@@ -17,11 +17,13 @@ from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QObject, QEvent, QSize, pyqtSignal
-from PyQt6.QtGui import QPixmap, QIcon, QColor, QFontMetrics
+from PyQt6.QtCore import Qt, QTimer, QObject, QEvent, QSize, QRectF, pyqtSignal
+from PyQt6.QtGui import (
+    QPixmap, QIcon, QColor, QFontMetrics, QPainter, QPen, QLinearGradient, QPainterPath,
+)
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QLabel, QPushButton, QStackedWidget, QToolButton,
-    QHBoxLayout, QVBoxLayout, QGridLayout, QProgressBar, QScrollArea, QScroller,
+    QApplication, QWidget, QLabel, QSizePolicy, QPushButton, QStackedWidget, QToolButton,
+    QHBoxLayout, QVBoxLayout, QGridLayout, QScrollArea, QScroller,
 )
 
 # -------style-------------------------------------------------------------#
@@ -40,35 +42,30 @@ def scaled(value, factor):
 def style_for_scale(scale):
     px = lambda value: scaled(value, scale)
     return f"""
-QWidget {{ background: {BG}; color: {TEXT}; font-family: {FONT}; font-size: {px(18)}px; }}
+QWidget {{ background: {BG}; color: {TEXT}; font-family: {FONT}; font-size: {px(16)}px; }}
 QLabel#panel {{ background: {PANEL}; border-radius: {px(10)}px; }}
-QLabel#head {{ color: {TEXT}; font-size: {px(20)}px; }}
+QLabel#head {{ color: {TEXT}; font-size: {px(16)}px; }}
 QLabel#accent {{ color: {PURPLE}; }}
-QLabel#status {{ color: {PURPLE_DIM}; font-size: {px(16)}px; }}
-QLabel#title {{ color: {PURPLE}; font-size: {px(30)}px; font-weight: bold; }}
-QLabel#artist {{ color: {TEXT}; font-size: {px(22)}px; }}
-QLabel#time {{ color: {PURPLE_DIM}; font-size: {px(16)}px; }}
+QLabel#status {{ color: {PURPLE_DIM}; font-size: {px(14)}px; }}
+QLabel#title {{ color: {PURPLE}; font-size: {px(26)}px; font-weight: bold; }}
+QLabel#artist {{ color: {TEXT}; font-size: {px(18)}px; }}
+QLabel#time {{ color: {PURPLE_DIM}; font-size: {px(14)}px; }}
 QPushButton {{
     background: {PANEL}; color: {PURPLE}; border: {px(2)}px solid {PURPLE_DIM};
-    border-radius: {px(12)}px; font-size: {px(28)}px;
-    min-width: {px(64)}px; min-height: {px(64)}px;
+    border-radius: {px(12)}px; font-size: {px(24)}px;
+    min-width: {px(56)}px; min-height: {px(56)}px;
 }}
 QPushButton:pressed {{ background: {PURPLE_DIM}; }}
 QPushButton#big {{
-    min-width: {px(96)}px; min-height: {px(96)}px; font-size: {px(40)}px;
+    min-width: {px(72)}px; min-height: {px(72)}px; font-size: {px(32)}px;
     border-color: {PURPLE};
 }}
-QPushButton#small {{ min-width: {px(56)}px; min-height: {px(56)}px; font-size: {px(22)}px; }}
+QPushButton#small {{ min-width: {px(48)}px; min-height: {px(48)}px; font-size: {px(20)}px; }}
 QToolButton {{
     background: {PANEL}; color: {TEXT}; border: {px(2)}px solid {PURPLE_DIM};
-    border-radius: {px(12)}px; font-size: {px(15)}px; padding: {px(6)}px;
+    border-radius: {px(12)}px; font-size: {px(14)}px; padding: {px(4)}px;
 }}
 QToolButton:pressed {{ background: {PURPLE_DIM}; }}
-QProgressBar {{
-    background: {PANEL}; border: none; border-radius: {px(4)}px;
-    max-height: {px(8)}px; min-height: {px(8)}px;
-}}
-QProgressBar::chunk {{ background: {PURPLE}; border-radius: {px(4)}px; }}
 QScrollArea {{ border: none; }}
 """
 
@@ -172,11 +169,27 @@ SCOPES = ("playlist-read-private playlist-read-collaborative "
           "user-modify-playback-state user-read-playback-state")
 
 
+def tint_icon(icon, color, size=128):
+    """Colora l'icona (mantiene la trasparenza): così vanno bene anche icone nere."""
+    pm = icon.pixmap(QSize(size, size))
+    if pm.isNull():
+        return icon
+    out = QPixmap(pm.size())
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.drawPixmap(0, 0, pm)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(out.rect(), QColor(color))
+    painter.end()
+    return QIcon(out)
+
+
 def custom_icon(key):
     try:
-        icons = json.loads(CONFIG_PATH.read_text("utf-8-sig")).get("icons", {})
+        config = json.loads(CONFIG_PATH.read_text("utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return QIcon()
+    icons = config.get("icons", {}) if isinstance(config, dict) else {}
     path = icons.get(key) if isinstance(icons, dict) else None
     if not path:
         return QIcon()
@@ -186,6 +199,11 @@ def custom_icon(key):
     icon = QIcon(str(path))
     if icon.isNull():
         print(f"Icona '{key}' non trovata o non valida: {path}", file=sys.stderr)
+        return icon
+    # "icon_color" in config.json: colore esadecimale, oppure "original" per non colorare
+    color = config.get("icon_color", PURPLE)
+    if color and str(color).lower() != "original":
+        icon = tint_icon(icon, color)
     return icon
 
 
@@ -472,6 +490,218 @@ def fmt(sec: float) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
+class SpectrumVisualizer(QWidget):
+    """Barre dal basso con alone viola che pulsa col volume; progresso in fondo."""
+    BAR_COUNT = 64
+
+    def __init__(self, scale=1.0):
+        super().__init__()
+        self.scale = scale
+        self._progress = 0.0
+        self._playing = False
+        self._error = ""
+        self._energy = 0.0
+        self._levels = [0.0] * self.BAR_COUNT
+        self._targets = [0.0] * self.BAR_COUNT
+        self.setMinimumHeight(scaled(40, scale))
+        self.setMaximumHeight(scaled(130, scale))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._animate)
+        self._timer.start(25)
+
+    def set_levels(self, levels):
+        if not self._playing or len(levels) != self.BAR_COUNT:
+            return
+        self._targets = [max(0.0, min(1.0, float(level))) for level in levels]
+
+    def set_progress(self, progress):
+        self._progress = max(0.0, min(1.0, progress))
+        self.update()
+
+    def set_playing(self, playing):
+        self._playing = playing
+        if not playing:
+            self._targets = [0.0] * self.BAR_COUNT
+
+    def set_error(self, message):
+        self._error = message
+        self.update()
+
+    def _animate(self):
+        changed = False
+        for i, target in enumerate(self._targets):
+            current = self._levels[i]
+            smoothing = 0.65 if target > current else 0.18   # sale in fretta, scende morbido
+            updated = current + (target - current) * smoothing
+            if abs(updated - current) > 0.001:
+                self._levels[i] = updated
+                changed = True
+        target_energy = sum(self._targets) / self.BAR_COUNT
+        energy = self._energy + (target_energy - self._energy) * 0.12
+        if abs(energy - self._energy) > 0.001:
+            self._energy = energy
+            changed = True
+        if changed:
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor(PANEL))
+        if self._error:
+            painter.setPen(QColor(PURPLE_DIM))
+            painter.drawText(
+                self.rect(), Qt.AlignmentFlag.AlignCenter,
+                "Visualizzatore audio non disponibile: installa soundcard e numpy")
+            return
+
+        width, height = self.width(), self.height()
+        strip = scaled(4, self.scale)                 # striscia del progresso
+        base = height - strip - scaled(3, self.scale) # linea di base delle barre
+
+        # alone viola dietro le barre: più intenso quando la musica è forte
+        glow = QLinearGradient(0, base, 0, 0)
+        c_low = QColor(PURPLE)
+        c_low.setAlpha(int(35 + 110 * min(1.0, self._energy * 1.6)))
+        c_mid = QColor(PURPLE)
+        c_mid.setAlpha(int(8 + 40 * min(1.0, self._energy * 1.6)))
+        c_top = QColor(PURPLE)
+        c_top.setAlpha(0)
+        glow.setColorAt(0.0, c_low)
+        glow.setColorAt(0.6, c_mid)
+        glow.setColorAt(1.0, c_top)
+        painter.fillRect(0, 0, width, base, glow)
+
+        # barre ancorate in basso
+        gap = scaled(3, self.scale)
+        bar_width = max(1.0, (width - gap * (self.BAR_COUNT - 1)) / self.BAR_COUNT)
+        radius = min(bar_width / 2, scaled(2, self.scale))
+        min_h = scaled(3, self.scale)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(PURPLE))
+        for i, level in enumerate(self._levels):
+            bar_height = max(min_h, level * base * 0.96)
+            painter.drawRoundedRect(
+                QRectF(i * (bar_width + gap), base - bar_height, bar_width, bar_height),
+                radius, radius)
+
+        # progresso del brano
+        track = QColor(PURPLE_DIM)
+        track.setAlpha(140)
+        painter.setBrush(track)
+        painter.drawRoundedRect(QRectF(0, height - strip, width, strip), strip / 2, strip / 2)
+        if self._progress > 0:
+            painter.setBrush(QColor(TEXT))
+            painter.drawRoundedRect(
+                QRectF(0, height - strip, self._progress * width, strip), strip / 2, strip / 2)
+
+
+class AudioLoopback(QObject):
+    levels = pyqtSignal(list)
+    error = pyqtSignal(str)
+    SAMPLE_RATE = 44100
+    BLOCK_SIZE = 1024        # aggiornamento ~43 volte al secondo
+    WINDOW_SIZE = 2048       # finestra FFT mobile: buona risoluzione sui bassi
+    BAR_COUNT = SpectrumVisualizer.BAR_COUNT
+    MIN_FREQ = 45
+    MAX_FREQ = 16000
+    # Sensibilità: abbassa DB_FLOOR (es. -80) per far reagire anche i suoni deboli,
+    # alzalo (es. -65) per ignorare di più il rumore di fondo.
+    DB_FLOOR = -74.0
+    DB_CEIL = -14.0
+
+    def __init__(self):
+        super().__init__()
+        self._stop = threading.Event()
+        self._playing = threading.Event()
+        self._thread = None
+        self._agc = 0.0
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._capture, daemon=True)
+            self._thread.start()
+
+    def set_playing(self, playing):
+        if playing:
+            self._playing.set()
+        else:
+            self._playing.clear()
+
+    def stop(self):
+        self._stop.set()
+        self._playing.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1)
+
+    @classmethod
+    def spectrum_levels(cls, samples, np):
+        audio = np.asarray(samples, dtype=float)
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if audio.size < 8:
+            return [0.0] * cls.BAR_COUNT
+        audio = audio - audio.mean()
+        window = np.hanning(audio.size)
+        spectrum = np.abs(np.fft.rfft(audio * window)) * 2.0 / max(float(window.sum()), 1e-12)
+        frequencies = np.fft.rfftfreq(audio.size, d=1.0 / cls.SAMPLE_RATE)
+        edges = np.geomspace(cls.MIN_FREQ, cls.MAX_FREQ, cls.BAR_COUNT + 1)
+        values = np.empty(cls.BAR_COUNT)
+        for i, (low, high) in enumerate(zip(edges[:-1], edges[1:])):
+            first = int(np.searchsorted(frequencies, low))
+            last = int(np.searchsorted(frequencies, high))
+            if last > first:
+                values[i] = spectrum[first:last].max()
+            else:   # banda più stretta di un bin FFT: interpola
+                values[i] = np.interp(np.sqrt(low * high), frequencies, spectrum)
+        # compensa il calo naturale degli acuti (~3 dB per ottava) per un profilo più uniforme
+        centers = np.sqrt(edges[:-1] * edges[1:])
+        values = values * np.sqrt(centers / 1000.0)
+        db = 20.0 * np.log10(values + 1e-6)
+        levels = np.clip((db - cls.DB_FLOOR) / (cls.DB_CEIL - cls.DB_FLOOR), 0.0, 1.0)
+        smooth = np.convolve(levels, np.array([0.25, 0.5, 0.25]), mode="same")
+        return np.clip(smooth, 0.0, 1.0).tolist()
+
+    def _apply_gain(self, levels, np):
+        """Guadagno automatico: amplifica i brani con volume basso, mai in attenuazione."""
+        arr = np.asarray(levels, dtype=float)
+        self._agc = max(float(arr.max()), self._agc * 0.995)
+        gain = min(2.0, max(1.0, 0.9 / max(self._agc, 0.2)))
+        return np.clip(arr * gain, 0.0, 1.0).tolist()
+
+    def _capture(self):
+        try:
+            import numpy as np
+            import soundcard as sc
+        except ImportError as e:
+            self.error.emit(f"Installa le dipendenze audio: python -m pip install soundcard numpy ({e})")
+            return
+
+        while not self._stop.is_set():
+            if not self._playing.wait(0.1) or self._stop.is_set():
+                continue
+            try:
+                speaker = sc.default_speaker()
+                if speaker is None:
+                    raise RuntimeError("nessun dispositivo di uscita audio predefinito")
+                loopback = sc.get_microphone(
+                    id=str(speaker.name), include_loopback=True)
+                window = np.zeros(self.WINDOW_SIZE)
+                with loopback.recorder(
+                        samplerate=self.SAMPLE_RATE, blocksize=self.BLOCK_SIZE) as recorder:
+                    while self._playing.is_set() and not self._stop.is_set():
+                        samples = recorder.record(numframes=self.BLOCK_SIZE)
+                        mono = samples.mean(axis=1) if samples.ndim > 1 else samples
+                        window = np.concatenate((window[len(mono):], mono))
+                        levels = self.spectrum_levels(window, np)
+                        self.levels.emit(self._apply_gain(levels, np))
+            except Exception as e:
+                if not self._stop.is_set():
+                    self.error.emit(f"Loopback audio non disponibile: {e}")
+                return
+
+
 def screen_pixel_size(screen):
     ratio = screen.devicePixelRatio()
     size = screen.size()
@@ -499,6 +729,53 @@ def select_screen(screens, screen_index=None):
     return target if target is not None else screens[0]
 
 
+class CoverWidget(QWidget):
+    """Copertina quadrata che si adatta allo spazio disponibile (non può far crescere la finestra)."""
+
+    def __init__(self, radius=10):
+        super().__init__()
+        self._pm = None
+        self._radius = radius
+        self._cache = (0, None)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def sizeHint(self):
+        return QSize(300, 300)
+
+    def setPixmap(self, pm):
+        self._pm = pm if (pm is not None and not pm.isNull()) else None
+        self._cache = (0, None)
+        self.update()
+
+    def paintEvent(self, event):
+        side = min(self.width(), self.height())
+        if side <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = QRectF(0, (self.height() - side) / 2, side, side)
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._radius, self._radius)
+        painter.setClipPath(path)
+        painter.fillRect(rect, QColor(PANEL))
+        if self._pm is not None:
+            if self._cache[0] != side:
+                self._cache = (side, self._pm.scaled(
+                    int(side), int(side), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+            scaled_pm = self._cache[1]
+            painter.drawPixmap(
+                int(rect.x() + (side - scaled_pm.width()) / 2),
+                int(rect.y() + (side - scaled_pm.height()) / 2), scaled_pm)
+        else:
+            painter.setPen(QColor(PURPLE_DIM))
+            font = painter.font()
+            font.setPixelSize(max(12, int(side / 4)))
+            painter.setFont(font)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "♪")
+
+
 class MusicPage(QWidget):
     def __init__(self, scale=1.0, large_layout=False, screen_height=600):
         super().__init__()
@@ -508,13 +785,8 @@ class MusicPage(QWidget):
         self.playing = False
         self.stamp = time.time()
 
-        self.cover = QLabel()
-        cover_size = scaled(380, scale)
-        if large_layout:
-            cover_size = min(cover_size, int(screen_height * 0.62))
-        self.cover.setFixedSize(cover_size, cover_size)
-        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover.setObjectName("panel")
+        self.cover = CoverWidget(scaled(10, scale))
+        self.cover.setMinimumSize(scaled(80, scale), scaled(80, scale))
 
         head = QLabel("> /Media")
         self.head = head
@@ -524,9 +796,11 @@ class MusicPage(QWidget):
         self.artist = ElidedLabel("")
         self.artist.setObjectName("artist")
 
-        self.bar = QProgressBar()
-        self.bar.setTextVisible(False)
-        self.bar.setRange(0, 1000)
+        self.bar = SpectrumVisualizer(scale)
+        self.audio_loopback = AudioLoopback()
+        self.audio_loopback.levels.connect(self.bar.set_levels)
+        self.audio_loopback.error.connect(self.bar.set_error)
+        self.audio_loopback.start()
         self.t_pos = QLabel("0:00")
         self.t_pos.setObjectName("time")
         self.t_dur = QLabel("0:00")
@@ -544,13 +818,13 @@ class MusicPage(QWidget):
             (self.btn_prev, "previous", "⏮"),
             (self.btn_next, "next", "⏭"),
         ):
-            self._set_control_icon(button, key, fallback, scaled(42, scale))
+            self._set_control_icon(button, key, fallback, scaled(30, scale))
         self._set_play_icon(False)
         self.btn_prev.clicked.connect(lambda: press_key(VK_PREV))
         self.btn_play.clicked.connect(lambda: press_key(VK_PLAY_PAUSE))
         self.btn_next.clicked.connect(lambda: press_key(VK_NEXT))
         controls = QHBoxLayout()
-        controls.setSpacing(scaled(24, scale))
+        controls.setSpacing(scaled(20, scale))
         controls.addStretch()
         controls.addWidget(self.btn_prev)
         controls.addWidget(self.btn_play)
@@ -566,10 +840,10 @@ class MusicPage(QWidget):
             (vol_up, "volume_up", "🔊", VK_VOLUME_UP),
         ):
             b.setObjectName("small")
-            self._set_control_icon(b, key, fallback, scaled(32, scale))
+            self._set_control_icon(b, key, fallback, scaled(24, scale))
             b.clicked.connect(lambda _, v=vk: press_key(v))
         vol = QHBoxLayout()
-        vol.setSpacing(scaled(16, scale))
+        vol.setSpacing(scaled(14, scale))
         vol.addStretch()
         vol.addWidget(vol_down)
         vol.addWidget(vol_mute)
@@ -585,9 +859,9 @@ class MusicPage(QWidget):
             details.addStretch()
 
             hero = QHBoxLayout()
-            hero.setSpacing(scaled(36, scale))
-            hero.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignVCenter)
-            hero.addLayout(details, 1)
+            hero.setSpacing(scaled(28, scale))
+            hero.addWidget(self.cover, 4)
+            hero.addLayout(details, 6)
 
             actions = QHBoxLayout()
             actions.addLayout(controls, 2)
@@ -596,9 +870,9 @@ class MusicPage(QWidget):
             root = QVBoxLayout(self)
             margin = scaled(10, scale)
             root.setContentsMargins(margin, margin, margin, margin)
-            root.setSpacing(scaled(4, scale))
-            root.addLayout(hero, 1)
-            root.addWidget(self.bar)
+            root.setSpacing(scaled(8, scale))
+            root.addLayout(hero, 4)
+            root.addWidget(self.bar, 1)
             root.addLayout(times)
             root.addLayout(actions)
         else:
@@ -607,8 +881,8 @@ class MusicPage(QWidget):
             right.addSpacing(scaled(10, scale))
             right.addWidget(self.title)
             right.addWidget(self.artist)
-            right.addStretch()
-            right.addWidget(self.bar)
+            right.addStretch(1)
+            right.addWidget(self.bar, 1)
             right.addLayout(times)
             right.addSpacing(scaled(10, scale))
             right.addLayout(controls)
@@ -616,11 +890,11 @@ class MusicPage(QWidget):
             right.addLayout(vol)
 
             root = QHBoxLayout(self)
-            margin = scaled(24, scale)
+            margin = scaled(16, scale)
             root.setContentsMargins(margin, margin, margin, margin)
-            root.setSpacing(scaled(28, scale))
-            root.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignTop)
-            root.addLayout(right, 1)
+            root.setSpacing(scaled(24, scale))
+            root.addWidget(self.cover, 4)
+            root.addLayout(right, 6)
 
         self.tick = QTimer(self)
         self.tick.timeout.connect(self._refresh_bar)
@@ -640,7 +914,7 @@ class MusicPage(QWidget):
         state = "pause" if playing else "play"
         fallback = "⏸" if playing else "▶"
         self._set_control_icon(
-            self.btn_play, state, fallback, scaled(52, self.scale))
+            self.btn_play, state, fallback, scaled(38, self.scale))
 
     def on_media(self, info: dict):
         if info.get("error"):
@@ -651,40 +925,48 @@ class MusicPage(QWidget):
             self.title.setFullText("Nessun brano")
             self.artist.setFullText("Apri Spotify e premi play")
             self.playing = False
+            self.pos, self.dur, self.stamp = 0.0, 0.0, time.time()
+            self.bar.set_playing(False)
+            self.audio_loopback.set_playing(False)
             self._set_play_icon(False)
+            self._refresh_bar()
             return
         self.title.setFullText(info["title"] or "Sconosciuto")
         self.artist.setFullText(info["artist"] or "Artista non disponibile")
         self.playing = info["playing"]
         self.pos, self.dur, self.stamp = info["pos"], info["dur"], time.time()
+        self.bar.set_playing(self.playing)
+        self.audio_loopback.set_playing(self.playing)
         self._set_play_icon(self.playing)
         if info.get("cover_changed"):
             data = info.get("cover")
             pm = QPixmap()
             if data and pm.loadFromData(data):
-                self.cover.setPixmap(pm.scaled(
-                    self.cover.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation))
+                self.cover.setPixmap(pm)
             else:
-                self.cover.setPixmap(QPixmap())
-                self.cover.setText("♪")
+                self.cover.setPixmap(None)
         self._refresh_bar()
 
     def _refresh_bar(self):
         pos = self.pos + (time.time() - self.stamp if self.playing else 0)
         if self.dur > 0:
             pos = min(pos, self.dur)
-            self.bar.setValue(int(pos / self.dur * 1000))
+            self.bar.set_progress(pos / self.dur)
         else:
-            self.bar.setValue(0)
+            self.bar.set_progress(0.0)
         self.t_pos.setText(fmt(pos))
         self.t_dur.setText(fmt(self.dur))
+
+    def stop_audio(self):
+        self.audio_loopback.stop()
 
 
 class PlaylistsPage(QWidget):
     played = pyqtSignal()
-    COLS = 4
-    ICON = 150
+    COLS = 5
+    ICON = 112
+    TILE_W = 172
+    TILE_H = 160
 
     def __init__(self, worker: SpotifyWorker, scale=1.0):
         super().__init__()
@@ -733,7 +1015,7 @@ class PlaylistsPage(QWidget):
         worker.cover.connect(self.on_cover)
 
     @staticmethod
-    def _short(name, n=20):
+    def _short(name, n=16):
         return name if len(name) <= n else name[:n - 1] + "…"
 
     def on_loaded(self, items):
@@ -749,7 +1031,7 @@ class PlaylistsPage(QWidget):
             b.setText(self._short(it["name"]))
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             b.setFixedSize(
-                scaled(228, self.scale), scaled(212, self.scale))
+                scaled(self.TILE_W, self.scale), scaled(self.TILE_H, self.scale))
             b.clicked.connect(lambda _, n=it["name"], u=it["uri"]: self._play(n, u))
             self.grid.addWidget(b, i // self.COLS, i % self.COLS)
             self.buttons.append(b)
@@ -803,7 +1085,7 @@ class Main(QWidget):
 
         bottom = QHBoxLayout()
         bottom.setContentsMargins(
-            scaled(24, scale), 0, scaled(24, scale), scaled(12, scale))
+            scaled(16, scale), 0, scaled(16, scale), scaled(8, scale))
         bottom.addWidget(prev_b)
         bottom.addStretch()
         bottom.addWidget(self.dots)
@@ -889,6 +1171,8 @@ def main():
         f"Schermo selezionato: {target.name()} "
         f"({physical_width}x{physical_height} px)")
     w = Main(scale, large_layout, target.size().height())
+    app.aboutToQuit.connect(w.music.stop_audio)
+    w.setFixedSize(target.size())
     w.setGeometry(target.geometry())
     w.show()
     sys.exit(app.exec())
