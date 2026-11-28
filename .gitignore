@@ -1,0 +1,10 @@
+.spotify_token.json
+config.json
+venv/
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,790 @@
+
+import os
+import sys
+import json
+import time
+import base64
+import hashlib
+import secrets
+import asyncio
+import threading
+import ctypes
+import webbrowser
+import urllib.parse
+import urllib.request
+import urllib.error
+from datetime import datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QTimer, QObject, QEvent, QSize, pyqtSignal
+from PyQt6.QtGui import QPixmap, QIcon, QColor, QFontMetrics
+from PyQt6.QtWidgets import (
+    QApplication, QWidget, QLabel, QPushButton, QStackedWidget, QToolButton,
+    QHBoxLayout, QVBoxLayout, QGridLayout, QProgressBar, QScrollArea, QScroller,
+)
+
+# -------style-------------------------------------------------------------#
+
+BG = "#0b0b0e"
+PANEL = "#141418"
+PURPLE = "#8a5cf6"
+PURPLE_DIM = "#4b3a7a"
+TEXT = "#d9d4ee"
+FONT = "Consolas"
+
+STYLE = f"""
+QWidget {{ background: {BG}; color: {TEXT}; font-family: {FONT}; font-size: 18px; }}
+QLabel#panel {{ background: {PANEL}; border-radius: 10px; }}
+QLabel#head {{ color: {TEXT}; font-size: 20px; }}
+QLabel#accent {{ color: {PURPLE}; }}
+QLabel#status {{ color: {PURPLE_DIM}; font-size: 16px; }}
+QLabel#title {{ color: {PURPLE}; font-size: 30px; font-weight: bold; }}
+QLabel#artist {{ color: {TEXT}; font-size: 22px; }}
+QLabel#time {{ color: {PURPLE_DIM}; font-size: 16px; }}
+QPushButton {{
+    background: {PANEL}; color: {PURPLE}; border: 2px solid {PURPLE_DIM};
+    border-radius: 12px; font-size: 28px; min-width: 64px; min-height: 64px;
+}}
+QPushButton:pressed {{ background: {PURPLE_DIM}; }}
+QPushButton#big {{ min-width: 96px; min-height: 96px; font-size: 40px; border-color: {PURPLE}; }}
+QPushButton#small {{ min-width: 56px; min-height: 56px; font-size: 22px; }}
+QToolButton {{
+    background: {PANEL}; color: {TEXT}; border: 2px solid {PURPLE_DIM};
+    border-radius: 12px; font-size: 15px; padding: 6px;
+}}
+QToolButton:pressed {{ background: {PURPLE_DIM}; }}
+QProgressBar {{ background: {PANEL}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
+QProgressBar::chunk {{ background: {PURPLE}; border-radius: 4px; }}
+QScrollArea {{ border: none; }}
+"""
+
+# ------------------------------------------------------- tasti multimediali --- #
+VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP = 0xAD, 0xAE, 0xAF
+VK_NEXT, VK_PREV, VK_PLAY_PAUSE = 0xB0, 0xB1, 0xB3
+
+
+def press_key(vk: int):
+    """Invia un tasto multimediale (non ruba il focus alla finestra attiva)."""
+    user32 = ctypes.windll.user32
+    user32.keybd_event(vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, 2, 0)  # KEYUP
+
+
+# ------------------------------------------- lettura sessione multimediale --- #
+class MediaPoller(QObject):
+    """Legge brano, copertina e posizione dalla sessione multimediale di Windows."""
+    updated = pyqtSignal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self._last_key = None
+        threading.Thread(target=lambda: asyncio.run(self._main()), daemon=True).start()
+
+    async def _main(self):
+        try:
+            from winsdk.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as Manager,
+            )
+        except Exception as e:  # winsdk non installato
+            self.updated.emit({"error": f"winsdk mancante: {e}"})
+            return
+        manager = await Manager.request_async()
+        while True:
+            try:
+                info = await self._fetch(manager)
+            except Exception as e:
+                info = {"error": str(e)}
+            self.updated.emit(info)
+            await asyncio.sleep(1)
+
+    async def _fetch(self, manager):
+        session = None
+        for s in manager.get_sessions():
+            if "spotify" in s.source_app_user_model_id.lower():
+                session = s
+                break
+        if session is None:
+            session = manager.get_current_session()
+        if session is None:
+            return {"none": True}
+
+        props = await session.try_get_media_properties_async()
+        timeline = session.get_timeline_properties()
+        playback = session.get_playback_info()
+
+        title = props.title or ""
+        artist = props.artist or ""          # a volte arriva vuoto
+        info = {
+            "title": title,
+            "artist": artist,
+            "playing": int(playback.playback_status) == 4,   # 4 = PLAYING
+            "pos": timeline.position.total_seconds(),
+            "dur": timeline.end_time.total_seconds(),
+        }
+
+        key = (title, artist)
+        if key != self._last_key:                 # copertina solo se cambia il brano
+            self._last_key = key
+            info["cover"] = await self._read_cover(props)
+            info["cover_changed"] = True
+        return info
+
+    @staticmethod
+    async def _read_cover(props):
+        try:
+            from winsdk.windows.storage.streams import Buffer, DataReader, InputStreamOptions
+            ref = props.thumbnail
+            if ref is None:
+                return None
+            stream = await ref.open_read_async()
+            size = stream.size
+            buf = Buffer(size)
+            await stream.read_async(buf, size, InputStreamOptions.READ_AHEAD)
+            reader = DataReader.from_buffer(buf)
+            data = bytearray(buf.length)
+            reader.read_bytes(data)
+            return bytes(data)
+        except Exception:
+            return None
+
+
+# ------------------------------------------------------- Spotify Web API ---
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+TOKEN_PATH = BASE_DIR / ".spotify_token.json"
+REDIRECT_PORT = 8888
+REDIRECT_URI = f"http://127.0.0.1:{REDIRECT_PORT}/callback"
+SCOPES = ("playlist-read-private playlist-read-collaborative "
+          "user-modify-playback-state user-read-playback-state")
+
+
+def custom_icon(key):
+    try:
+        icons = json.loads(CONFIG_PATH.read_text("utf-8-sig")).get("icons", {})
+    except (OSError, json.JSONDecodeError):
+        return QIcon()
+    path = icons.get(key) if isinstance(icons, dict) else None
+    if not path:
+        return QIcon()
+    path = Path(path)
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    icon = QIcon(str(path))
+    if icon.isNull():
+        print(f"Icona '{key}' non trovata o non valida: {path}", file=sys.stderr)
+    return icon
+
+
+class SpotifyError(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(f"{code} {message}".strip())
+        self.code = code
+
+
+class Spotify:
+    def __init__(self):
+        if not CONFIG_PATH.exists():
+            CONFIG_PATH.write_text(json.dumps({"client_id": ""}, indent=2), "utf-8")
+        try:
+            self.client_id = json.loads(CONFIG_PATH.read_text("utf-8")).get("client_id", "").strip()
+        except Exception:
+            self.client_id = ""
+        try:
+            self.tokens = json.loads(TOKEN_PATH.read_text("utf-8"))
+        except Exception:
+            self.tokens = {}
+
+    def reload_config(self):
+        """Rilegge config.json, così il Client ID si può incollare senza riavviare."""
+        try:
+            self.client_id = json.loads(CONFIG_PATH.read_text("utf-8-sig")).get("client_id", "").strip()
+        except Exception:
+            self.client_id = ""
+
+    # --- autenticazione (Authorization Code + PKCE, senza client secret) ---
+    def has_token(self):
+        return bool(self.tokens.get("refresh_token"))
+
+    def _save(self):
+        TOKEN_PATH.write_text(json.dumps(self.tokens), "utf-8")
+
+    def _token_request(self, form: dict):
+        data = urllib.parse.urlencode(form).encode()
+        req = urllib.request.Request(
+            "https://accounts.spotify.com/api/token", data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            tok = json.loads(r.read())
+        tok.setdefault("refresh_token", self.tokens.get("refresh_token"))
+        tok["expires_at"] = time.time() + tok.get("expires_in", 3600) - 30
+        self.tokens = tok
+        self._save()
+
+    def authorize(self):
+        verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        state = secrets.token_urlsafe(8)
+        url = "https://accounts.spotify.com/authorize?" + urllib.parse.urlencode({
+            "client_id": self.client_id, "response_type": "code",
+            "redirect_uri": REDIRECT_URI, "scope": SCOPES,
+            "code_challenge_method": "S256", "code_challenge": challenge,
+            "state": state,
+        })
+        result = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if "code" in q or "error" in q:
+                    result.update({k: v[0] for k, v in q.items()})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write("<html><body>Login completato. "
+                                 "Puoi chiudere questa scheda.</body></html>".encode())
+
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", REDIRECT_PORT), Handler)
+        server.timeout = 5
+        webbrowser.open(url)
+        deadline = time.time() + 180
+        while not result and time.time() < deadline:
+            server.handle_request()
+        server.server_close()
+        if "code" not in result or result.get("state") != state:
+            raise SpotifyError("login", result.get("error", "login non completato"))
+        self._token_request({
+            "grant_type": "authorization_code", "code": result["code"],
+            "redirect_uri": REDIRECT_URI, "client_id": self.client_id,
+            "code_verifier": verifier,
+        })
+
+    def ensure_token(self):
+        if not self.has_token():
+            self.authorize()
+        elif time.time() >= self.tokens.get("expires_at", 0):
+            try:
+                self._token_request({
+                    "grant_type": "refresh_token",
+                    "refresh_token": self.tokens["refresh_token"],
+                    "client_id": self.client_id,
+                })
+            except Exception:
+                self.authorize()
+
+    # --- chiamate API ---
+    def api(self, method, path, params=None, body=None, retry=True):
+        self.ensure_token()
+        url = "https://api.spotify.com/v1" + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "Authorization": "Bearer " + self.tokens["access_token"],
+            "Content-Type": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry:
+                self.tokens["expires_at"] = 0
+                return self.api(method, path, params, body, retry=False)
+            detail = ""
+            try:
+                detail = json.loads(e.read()).get("error", {}).get("message", "")
+            except Exception:
+                pass
+            raise SpotifyError(e.code, detail) from e
+
+    def playlists(self):
+        out, offset = [], 0
+        while True:
+            page = self.api("GET", "/me/playlists", params={"limit": 50, "offset": offset})
+            for it in page.get("items", []):
+                if not it:
+                    continue
+                imgs = it.get("images") or []
+                img = None
+                if imgs:  # immagine più vicina a ~300 px
+                    img = min(imgs, key=lambda i: abs((i.get("width") or 300) - 300)).get("url")
+                out.append({"name": it.get("name") or "Senza nome",
+                            "uri": it["uri"], "image": img})
+            if not page.get("next"):
+                break
+            offset += 50
+        return out
+
+    def play_playlist(self, uri):
+        body = {"context_uri": uri}
+        try:
+            self.api("PUT", "/me/player/play", body=body)
+            return
+        except SpotifyError as e:
+            if e.code != 404:     # 404 = nessun dispositivo attivo
+                raise
+        devices = self.api("GET", "/me/player/devices").get("devices", [])
+        pc = next((d for d in devices if d.get("type") == "Computer"),
+                  devices[0] if devices else None)
+        if not pc:
+            raise SpotifyError(404, "nessun dispositivo Spotify attivo")
+        self.api("PUT", "/me/player/play", params={"device_id": pc["id"]}, body=body)
+
+    def current_playlist_name(self):
+        state = self.api("GET", "/me/player")
+        context = state.get("context") or {}
+        uri = context.get("uri") or ""
+        if not uri.startswith("spotify:playlist:"):
+            return ""
+        playlist_id = uri.rsplit(":", 1)[-1]
+        try:
+            playlist = self.api("GET", f"/playlists/{playlist_id}",
+                                params={"fields": "name"})
+            return playlist.get("name") or ""
+        except SpotifyError:
+            return ""
+
+
+class SpotifyWorker(QObject):
+    status = pyqtSignal(str)
+    loaded = pyqtSignal(list)
+    cover = pyqtSignal(int, bytes)
+    playlist_name = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.sp = Spotify()
+        self._busy = False
+
+    def load(self):
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._load, daemon=True).start()
+
+    def _load(self):
+        try:
+            self.sp.reload_config()
+            if not self.sp.client_id:
+                self.status.emit(
+                    "Manca il Client ID. Crea un'app su developer.spotify.com/dashboard "
+                    f"(Redirect URI: {REDIRECT_URI}) e incolla il Client ID in config.json, "
+                    "poi tocca ↻.")
+                return
+            if not self.sp.has_token():
+                self.status.emit("Login Spotify: completa l'accesso nel browser sul PC...")
+            items = self.sp.playlists()
+            self.loaded.emit(items)
+            self.status.emit(f"{len(items)} playlist")
+            for i, it in enumerate(items):
+                if it["image"]:
+                    try:
+                        with urllib.request.urlopen(it["image"], timeout=15) as r:
+                            self.cover.emit(i, r.read())
+                    except Exception:
+                        pass
+        except Exception as e:
+            self.status.emit(f"Errore: {e}")
+        finally:
+            self._busy = False
+
+    def play(self, name, uri):
+        def run():
+            try:
+                self.sp.play_playlist(uri)
+                self.status.emit(f"In riproduzione: {name}")
+            except Exception as e:
+                try:  # ripiego: apre la playlist nell'app desktop
+                    os.startfile(uri)
+                    self.status.emit(f"Aperta {name} (premi play) - API: {e}")
+                except Exception:
+                    self.status.emit(f"Errore: {e}")
+        threading.Thread(target=run, daemon=True).start()
+
+    def poll_playlist_name(self):
+        def run():
+            try:
+                name = self.sp.current_playlist_name()
+                self.playlist_name.emit(name)
+            except Exception:
+                self.playlist_name.emit("")
+        threading.Thread(target=run, daemon=True).start()
+
+
+# ---------------------------------------------------------------- widget ---
+class ElidedLabel(QLabel):
+    """Label che tronca il testo con ... invece di allargarsi."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._full = ""
+        self.setMinimumWidth(10)
+
+    def setFullText(self, text):
+        self._full = text
+        self._elide()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._elide()
+
+    def _elide(self):
+        fm = QFontMetrics(self.font())
+        self.setText(fm.elidedText(self._full, Qt.TextElideMode.ElideRight, max(self.width(), 10)))
+
+
+def fmt(sec: float) -> str:
+    sec = max(0, int(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+class MusicPage(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.pos = 0.0
+        self.dur = 0.0
+        self.playing = False
+        self.stamp = time.time()
+
+        self.cover = QLabel()
+        self.cover.setFixedSize(380, 380)
+        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover.setObjectName("panel")
+
+        head = QLabel("> /Media")
+        self.head = head
+        head.setObjectName("head")
+        self.title = ElidedLabel("Nessun brano")
+        self.title.setObjectName("title")
+        self.artist = ElidedLabel("")
+        self.artist.setObjectName("artist")
+
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1000)
+        self.t_pos = QLabel("0:00")
+        self.t_pos.setObjectName("time")
+        self.t_dur = QLabel("0:00")
+        self.t_dur.setObjectName("time")
+        times = QHBoxLayout()
+        times.addWidget(self.t_pos)
+        times.addStretch()
+        times.addWidget(self.t_dur)
+
+        self.btn_prev = QPushButton("⏮")
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setObjectName("big")
+        self.btn_next = QPushButton("⏭")
+        for button, key, fallback in (
+            (self.btn_prev, "previous", "⏮"),
+            (self.btn_next, "next", "⏭"),
+        ):
+            self._set_control_icon(button, key, fallback, 42)
+        self._set_play_icon(False)
+        self.btn_prev.clicked.connect(lambda: press_key(VK_PREV))
+        self.btn_play.clicked.connect(lambda: press_key(VK_PLAY_PAUSE))
+        self.btn_next.clicked.connect(lambda: press_key(VK_NEXT))
+        controls = QHBoxLayout()
+        controls.setSpacing(24)
+        controls.addStretch()
+        controls.addWidget(self.btn_prev)
+        controls.addWidget(self.btn_play)
+        controls.addWidget(self.btn_next)
+        controls.addStretch()
+
+        vol_down = QPushButton("🔉")
+        vol_mute = QPushButton("🔇")
+        vol_up = QPushButton("🔊")
+        for b, key, fallback, vk in (
+            (vol_down, "volume_down", "🔉", VK_VOLUME_DOWN),
+            (vol_mute, "volume_mute", "🔇", VK_VOLUME_MUTE),
+            (vol_up, "volume_up", "🔊", VK_VOLUME_UP),
+        ):
+            b.setObjectName("small")
+            self._set_control_icon(b, key, fallback, 32)
+            b.clicked.connect(lambda _, v=vk: press_key(v))
+        vol = QHBoxLayout()
+        vol.setSpacing(16)
+        vol.addStretch()
+        vol.addWidget(vol_down)
+        vol.addWidget(vol_mute)
+        vol.addWidget(vol_up)
+        vol.addStretch()
+
+        right = QVBoxLayout()
+        right.addWidget(head)
+        right.addSpacing(10)
+        right.addWidget(self.title)
+        right.addWidget(self.artist)
+        right.addStretch()
+        right.addWidget(self.bar)
+        right.addLayout(times)
+        right.addSpacing(10)
+        right.addLayout(controls)
+        right.addSpacing(10)
+        right.addLayout(vol)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(24, 24, 24, 24)
+        root.setSpacing(28)
+        root.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignTop)
+        root.addLayout(right, 1)
+
+        self.tick = QTimer(self)
+        self.tick.timeout.connect(self._refresh_bar)
+        self.tick.start(500)
+
+    def set_playlist_name(self, name):
+        self.head.setText(f"> /Media /{name}" if name else "> /Media")
+
+    @staticmethod
+    def _set_control_icon(button, key, fallback, size):
+        icon = custom_icon(key)
+        button.setIcon(icon)
+        button.setIconSize(QSize(size, size))
+        button.setText("" if not icon.isNull() else fallback)
+
+    def _set_play_icon(self, playing):
+        state = "pause" if playing else "play"
+        fallback = "⏸" if playing else "▶"
+        self._set_control_icon(self.btn_play, state, fallback, 52)
+
+    def on_media(self, info: dict):
+        if info.get("error"):
+            self.title.setFullText("Errore lettura media")
+            self.artist.setFullText(info["error"])
+            return
+        if info.get("none"):
+            self.title.setFullText("Nessun brano")
+            self.artist.setFullText("Apri Spotify e premi play")
+            self.playing = False
+            self._set_play_icon(False)
+            return
+        self.title.setFullText(info["title"] or "Sconosciuto")
+        self.artist.setFullText(info["artist"] or "Artista non disponibile")
+        self.playing = info["playing"]
+        self.pos, self.dur, self.stamp = info["pos"], info["dur"], time.time()
+        self._set_play_icon(self.playing)
+        if info.get("cover_changed"):
+            data = info.get("cover")
+            pm = QPixmap()
+            if data and pm.loadFromData(data):
+                self.cover.setPixmap(pm.scaled(
+                    self.cover.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+            else:
+                self.cover.setPixmap(QPixmap())
+                self.cover.setText("♪")
+        self._refresh_bar()
+
+    def _refresh_bar(self):
+        pos = self.pos + (time.time() - self.stamp if self.playing else 0)
+        if self.dur > 0:
+            pos = min(pos, self.dur)
+            self.bar.setValue(int(pos / self.dur * 1000))
+        else:
+            self.bar.setValue(0)
+        self.t_pos.setText(fmt(pos))
+        self.t_dur.setText(fmt(self.dur))
+
+
+class PlaylistsPage(QWidget):
+    played = pyqtSignal()
+    COLS = 4
+    ICON = 150
+
+    def __init__(self, worker: SpotifyWorker):
+        super().__init__()
+        self.worker = worker
+        self.buttons = []
+
+        head = QLabel("> /Playlist")
+        head.setObjectName("head")
+        refresh = QPushButton("↻")
+        refresh.setObjectName("small")
+        refresh.clicked.connect(worker.load)
+        top = QHBoxLayout()
+        top.addWidget(head)
+        top.addStretch()
+        top.addWidget(refresh)
+
+        self.status = QLabel("Caricamento...")
+        self.status.setObjectName("status")
+        self.status.setWordWrap(True)
+
+        self.holder = QWidget()
+        self.grid = QGridLayout(self.holder)
+        self.grid.setSpacing(12)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.holder)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # scorrimento verticale col dito
+        QScroller.grabGesture(self.scroll.viewport(),
+                              QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 16, 24, 8)
+        lay.addLayout(top)
+        lay.addWidget(self.status)
+        lay.addWidget(self.scroll, 1)
+
+        worker.status.connect(self.status.setText)
+        worker.loaded.connect(self.on_loaded)
+        worker.cover.connect(self.on_cover)
+
+    @staticmethod
+    def _short(name, n=20):
+        return name if len(name) <= n else name[:n - 1] + "…"
+
+    def on_loaded(self, items):
+        for b in self.buttons:
+            b.deleteLater()
+        self.buttons = []
+        ph = QPixmap(self.ICON, self.ICON)
+        ph.fill(QColor(PANEL))
+        for i, it in enumerate(items):
+            b = QToolButton()
+            b.setIcon(QIcon(ph))
+            b.setIconSize(QSize(self.ICON, self.ICON))
+            b.setText(self._short(it["name"]))
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            b.setFixedSize(228, 212)
+            b.clicked.connect(lambda _, n=it["name"], u=it["uri"]: self._play(n, u))
+            self.grid.addWidget(b, i // self.COLS, i % self.COLS)
+            self.buttons.append(b)
+
+    def on_cover(self, i, data):
+        pm = QPixmap()
+        if 0 <= i < len(self.buttons) and pm.loadFromData(data):
+            self.buttons[i].setIcon(QIcon(pm.scaled(
+                self.ICON, self.ICON, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)))
+
+    def _play(self, name, uri):
+        self.status.setText(f"Avvio: {name}...")
+        self.worker.play(name, uri)
+        self.played.emit()
+
+
+class Main(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setStyleSheet(STYLE)
+
+        self.worker = SpotifyWorker()
+        self.stack = QStackedWidget()
+        self.music = MusicPage()
+        self.playlists = PlaylistsPage(self.worker)
+        self.stack.addWidget(self.music)
+        self.stack.addWidget(self.playlists)
+        self.playlists.played.connect(lambda: self.go_to(0))
+
+        prev_b = QPushButton("◀")
+        next_b = QPushButton("▶")
+        close_b = QPushButton("✕")
+        for b in (prev_b, next_b, close_b):
+            b.setObjectName("small")
+        prev_b.clicked.connect(lambda: self.go(-1))
+        next_b.clicked.connect(lambda: self.go(1))
+        close_b.clicked.connect(QApplication.quit)
+
+        self.dots = QLabel()
+        self.dots.setObjectName("accent")
+        self.dots.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.clock = QLabel()
+        self.clock.setObjectName("accent")
+
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(24, 0, 24, 12)
+        bottom.addWidget(prev_b)
+        bottom.addStretch()
+        bottom.addWidget(self.dots)
+        bottom.addStretch()
+        bottom.addWidget(self.clock)
+        bottom.addSpacing(12)
+        bottom.addWidget(next_b)
+        bottom.addSpacing(16)
+        bottom.addWidget(close_b)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stack, 1)
+        lay.addLayout(bottom)
+        self.update_dots()
+
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self.update_clock)
+        self.clock_timer.start(1000)
+        self.update_clock()
+
+        self.poller = MediaPoller()
+        self.poller.updated.connect(self.music.on_media)
+        self.worker.playlist_name.connect(self.music.set_playlist_name)
+        self.playlist_timer = QTimer(self)
+        self.playlist_timer.timeout.connect(self.worker.poll_playlist_name)
+        self.playlist_timer.start(5000)
+        self.worker.poll_playlist_name()
+        QTimer.singleShot(500, self.worker.load)
+
+        # swipe: tracciato a livello applicazione
+        self._press = None
+        QApplication.instance().installEventFilter(self)
+
+    def update_clock(self):
+        self.clock.setText(datetime.now().strftime("%H:%M"))
+
+    def go_to(self, n):
+        self.stack.setCurrentIndex(n)
+        self.update_dots()
+
+    def go(self, d):
+        self.go_to((self.stack.currentIndex() + d) % self.stack.count())
+
+    def update_dots(self):
+        i = self.stack.currentIndex()
+        self.dots.setText("  ".join("●" if k == i else "○" for k in range(self.stack.count())))
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QEvent.Type.MouseButtonPress:
+            self._press = (ev.globalPosition(), time.time())
+        elif t == QEvent.Type.MouseButtonRelease and self._press:
+            p0, t0 = self._press
+            d = ev.globalPosition() - p0
+            self._press = None
+            if abs(d.x()) > 140 and abs(d.y()) < 80 and time.time() - t0 < 0.8:
+                self.go(1 if d.x() < 0 else -1)
+        return False
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            QApplication.quit()
+
+
+def main():
+    app = QApplication(sys.argv)
+    w = Main()
+    # sceglie il 7" altrimenti schermo principale
+    target = next((s for s in app.screens()
+                   if s.size().width() == 1024 and s.size().height() == 600),
+                  app.primaryScreen())
+    w.setGeometry(target.geometry())
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
