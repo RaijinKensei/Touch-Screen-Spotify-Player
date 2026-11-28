@@ -1,6 +1,6 @@
 # Touch Screen Spotify Player
 
-Interfaccia a schermo intero pensata per un display touch da 7" (1024×600) per
+Interfaccia a schermo intero pensata per un display touch da 7" (1024×600) compatibile con RaspberryPi 3 e 4 per
 controllare Spotify su Windows. Mostra il brano in riproduzione, la copertina,
 l'artista, la posizione e la durata; permette di controllare la riproduzione,
 il volume di sistema e di avviare le playlist dell'account Spotify.
