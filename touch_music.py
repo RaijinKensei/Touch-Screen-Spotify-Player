@@ -33,29 +33,42 @@ PURPLE_DIM = "#4b3a7a"
 TEXT = "#d9d4ee"
 FONT = "Consolas"
 
-STYLE = f"""
-QWidget {{ background: {BG}; color: {TEXT}; font-family: {FONT}; font-size: 18px; }}
-QLabel#panel {{ background: {PANEL}; border-radius: 10px; }}
-QLabel#head {{ color: {TEXT}; font-size: 20px; }}
+def scaled(value, factor):
+    return max(1, round(value * factor))
+
+
+def style_for_scale(scale):
+    px = lambda value: scaled(value, scale)
+    return f"""
+QWidget {{ background: {BG}; color: {TEXT}; font-family: {FONT}; font-size: {px(18)}px; }}
+QLabel#panel {{ background: {PANEL}; border-radius: {px(10)}px; }}
+QLabel#head {{ color: {TEXT}; font-size: {px(20)}px; }}
 QLabel#accent {{ color: {PURPLE}; }}
-QLabel#status {{ color: {PURPLE_DIM}; font-size: 16px; }}
-QLabel#title {{ color: {PURPLE}; font-size: 30px; font-weight: bold; }}
-QLabel#artist {{ color: {TEXT}; font-size: 22px; }}
-QLabel#time {{ color: {PURPLE_DIM}; font-size: 16px; }}
+QLabel#status {{ color: {PURPLE_DIM}; font-size: {px(16)}px; }}
+QLabel#title {{ color: {PURPLE}; font-size: {px(30)}px; font-weight: bold; }}
+QLabel#artist {{ color: {TEXT}; font-size: {px(22)}px; }}
+QLabel#time {{ color: {PURPLE_DIM}; font-size: {px(16)}px; }}
 QPushButton {{
-    background: {PANEL}; color: {PURPLE}; border: 2px solid {PURPLE_DIM};
-    border-radius: 12px; font-size: 28px; min-width: 64px; min-height: 64px;
+    background: {PANEL}; color: {PURPLE}; border: {px(2)}px solid {PURPLE_DIM};
+    border-radius: {px(12)}px; font-size: {px(28)}px;
+    min-width: {px(64)}px; min-height: {px(64)}px;
 }}
 QPushButton:pressed {{ background: {PURPLE_DIM}; }}
-QPushButton#big {{ min-width: 96px; min-height: 96px; font-size: 40px; border-color: {PURPLE}; }}
-QPushButton#small {{ min-width: 56px; min-height: 56px; font-size: 22px; }}
+QPushButton#big {{
+    min-width: {px(96)}px; min-height: {px(96)}px; font-size: {px(40)}px;
+    border-color: {PURPLE};
+}}
+QPushButton#small {{ min-width: {px(56)}px; min-height: {px(56)}px; font-size: {px(22)}px; }}
 QToolButton {{
-    background: {PANEL}; color: {TEXT}; border: 2px solid {PURPLE_DIM};
-    border-radius: 12px; font-size: 15px; padding: 6px;
+    background: {PANEL}; color: {TEXT}; border: {px(2)}px solid {PURPLE_DIM};
+    border-radius: {px(12)}px; font-size: {px(15)}px; padding: {px(6)}px;
 }}
 QToolButton:pressed {{ background: {PURPLE_DIM}; }}
-QProgressBar {{ background: {PANEL}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
-QProgressBar::chunk {{ background: {PURPLE}; border-radius: 4px; }}
+QProgressBar {{
+    background: {PANEL}; border: none; border-radius: {px(4)}px;
+    max-height: {px(8)}px; min-height: {px(8)}px;
+}}
+QProgressBar::chunk {{ background: {PURPLE}; border-radius: {px(4)}px; }}
 QScrollArea {{ border: none; }}
 """
 
@@ -185,7 +198,9 @@ class SpotifyError(Exception):
 class Spotify:
     def __init__(self):
         if not CONFIG_PATH.exists():
-            CONFIG_PATH.write_text(json.dumps({"client_id": ""}, indent=2), "utf-8")
+            CONFIG_PATH.write_text(
+                json.dumps({"client_id": "", "screen_index": None}, indent=2),
+                "utf-8")
         try:
             self.client_id = json.loads(CONFIG_PATH.read_text("utf-8")).get("client_id", "").strip()
         except Exception:
@@ -194,6 +209,9 @@ class Spotify:
             self.tokens = json.loads(TOKEN_PATH.read_text("utf-8"))
         except Exception:
             self.tokens = {}
+        self._playlist_names = {}
+        self._rate_limit_until = 0.0
+        self._rate_limit_lock = threading.Lock()
 
     def reload_config(self):
         """Rilegge config.json, così il Client ID si può incollare senza riavviare."""
@@ -279,6 +297,11 @@ class Spotify:
     # --- chiamate API ---
     def api(self, method, path, params=None, body=None, retry=True):
         self.ensure_token()
+        with self._rate_limit_lock:
+            wait = self._rate_limit_until - time.monotonic()
+        if wait > 0:
+            raise SpotifyError(
+                429, f"Limite Spotify: attendi {max(1, int(wait))} secondi e riprova.")
         url = "https://api.spotify.com/v1" + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -300,6 +323,18 @@ class Spotify:
                 detail = json.loads(e.read()).get("error", {}).get("message", "")
             except Exception:
                 pass
+            if e.code == 429:
+                try:
+                    retry_after = max(1, int(float(e.headers.get("Retry-After", "30"))))
+                except (TypeError, ValueError):
+                    retry_after = 30
+                with self._rate_limit_lock:
+                    self._rate_limit_until = max(
+                        self._rate_limit_until, time.monotonic() + retry_after)
+                detail = (
+                    f"{detail}. Attendi {retry_after} secondi prima di riprovare."
+                    if detail else
+                    f"Limite di richieste superato. Attendi {retry_after} secondi.")
             raise SpotifyError(e.code, detail) from e
 
     def playlists(self):
@@ -318,6 +353,7 @@ class Spotify:
             if not page.get("next"):
                 break
             offset += 50
+        self._playlist_names = {item["uri"]: item["name"] for item in out}
         return out
 
     def play_playlist(self, uri):
@@ -339,15 +375,7 @@ class Spotify:
         state = self.api("GET", "/me/player")
         context = state.get("context") or {}
         uri = context.get("uri") or ""
-        if not uri.startswith("spotify:playlist:"):
-            return ""
-        playlist_id = uri.rsplit(":", 1)[-1]
-        try:
-            playlist = self.api("GET", f"/playlists/{playlist_id}",
-                                params={"fields": "name"})
-            return playlist.get("name") or ""
-        except SpotifyError:
-            return ""
+        return self._playlist_names.get(uri, "")
 
 
 class SpotifyWorker(QObject):
@@ -397,10 +425,12 @@ class SpotifyWorker(QObject):
         def run():
             try:
                 self.sp.play_playlist(uri)
+                self.playlist_name.emit(name)
                 self.status.emit(f"In riproduzione: {name}")
             except Exception as e:
                 try:  # ripiego: apre la playlist nell'app desktop
                     os.startfile(uri)
+                    self.playlist_name.emit(name)
                     self.status.emit(f"Aperta {name} (premi play) - API: {e}")
                 except Exception:
                     self.status.emit(f"Errore: {e}")
@@ -411,8 +441,8 @@ class SpotifyWorker(QObject):
             try:
                 name = self.sp.current_playlist_name()
                 self.playlist_name.emit(name)
-            except Exception:
-                self.playlist_name.emit("")
+            except Exception as e:
+                self.status.emit(f"Errore aggiornamento playlist: {e}")
         threading.Thread(target=run, daemon=True).start()
 
 
@@ -442,16 +472,47 @@ def fmt(sec: float) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
+def screen_pixel_size(screen):
+    ratio = screen.devicePixelRatio()
+    size = screen.size()
+    return round(size.width() * ratio), round(size.height() * ratio)
+
+
+def screen_with_resolution(screens, width, height):
+    return next((
+        screen for screen in screens
+        if abs(screen_pixel_size(screen)[0] - width) <= 4
+        and abs(screen_pixel_size(screen)[1] - height) <= 4
+    ), None)
+
+
+def select_screen(screens, screen_index=None):
+    if screen_index is not None:
+        if type(screen_index) is not int or not 0 <= screen_index < len(screens):
+            raise ValueError(
+                f"screen_index non valido: {screen_index}. "
+                f"Indica un valore tra 0 e {len(screens) - 1}.")
+        return screens[screen_index]
+    target = screen_with_resolution(screens, 1024, 600)
+    if target is None:
+        target = screen_with_resolution(screens, 1920, 1080)
+    return target if target is not None else screens[0]
+
+
 class MusicPage(QWidget):
-    def __init__(self):
+    def __init__(self, scale=1.0, large_layout=False, screen_height=600):
         super().__init__()
+        self.scale = scale
         self.pos = 0.0
         self.dur = 0.0
         self.playing = False
         self.stamp = time.time()
 
         self.cover = QLabel()
-        self.cover.setFixedSize(380, 380)
+        cover_size = scaled(380, scale)
+        if large_layout:
+            cover_size = min(cover_size, int(screen_height * 0.62))
+        self.cover.setFixedSize(cover_size, cover_size)
         self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover.setObjectName("panel")
 
@@ -483,13 +544,13 @@ class MusicPage(QWidget):
             (self.btn_prev, "previous", "⏮"),
             (self.btn_next, "next", "⏭"),
         ):
-            self._set_control_icon(button, key, fallback, 42)
+            self._set_control_icon(button, key, fallback, scaled(42, scale))
         self._set_play_icon(False)
         self.btn_prev.clicked.connect(lambda: press_key(VK_PREV))
         self.btn_play.clicked.connect(lambda: press_key(VK_PLAY_PAUSE))
         self.btn_next.clicked.connect(lambda: press_key(VK_NEXT))
         controls = QHBoxLayout()
-        controls.setSpacing(24)
+        controls.setSpacing(scaled(24, scale))
         controls.addStretch()
         controls.addWidget(self.btn_prev)
         controls.addWidget(self.btn_play)
@@ -505,34 +566,61 @@ class MusicPage(QWidget):
             (vol_up, "volume_up", "🔊", VK_VOLUME_UP),
         ):
             b.setObjectName("small")
-            self._set_control_icon(b, key, fallback, 32)
+            self._set_control_icon(b, key, fallback, scaled(32, scale))
             b.clicked.connect(lambda _, v=vk: press_key(v))
         vol = QHBoxLayout()
-        vol.setSpacing(16)
+        vol.setSpacing(scaled(16, scale))
         vol.addStretch()
         vol.addWidget(vol_down)
         vol.addWidget(vol_mute)
         vol.addWidget(vol_up)
         vol.addStretch()
 
-        right = QVBoxLayout()
-        right.addWidget(head)
-        right.addSpacing(10)
-        right.addWidget(self.title)
-        right.addWidget(self.artist)
-        right.addStretch()
-        right.addWidget(self.bar)
-        right.addLayout(times)
-        right.addSpacing(10)
-        right.addLayout(controls)
-        right.addSpacing(10)
-        right.addLayout(vol)
+        if large_layout:
+            details = QVBoxLayout()
+            details.addWidget(head)
+            details.addStretch()
+            details.addWidget(self.title)
+            details.addWidget(self.artist)
+            details.addStretch()
 
-        root = QHBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(28)
-        root.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignTop)
-        root.addLayout(right, 1)
+            hero = QHBoxLayout()
+            hero.setSpacing(scaled(36, scale))
+            hero.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignVCenter)
+            hero.addLayout(details, 1)
+
+            actions = QHBoxLayout()
+            actions.addLayout(controls, 2)
+            actions.addLayout(vol)
+
+            root = QVBoxLayout(self)
+            margin = scaled(10, scale)
+            root.setContentsMargins(margin, margin, margin, margin)
+            root.setSpacing(scaled(4, scale))
+            root.addLayout(hero, 1)
+            root.addWidget(self.bar)
+            root.addLayout(times)
+            root.addLayout(actions)
+        else:
+            right = QVBoxLayout()
+            right.addWidget(head)
+            right.addSpacing(scaled(10, scale))
+            right.addWidget(self.title)
+            right.addWidget(self.artist)
+            right.addStretch()
+            right.addWidget(self.bar)
+            right.addLayout(times)
+            right.addSpacing(scaled(10, scale))
+            right.addLayout(controls)
+            right.addSpacing(scaled(10, scale))
+            right.addLayout(vol)
+
+            root = QHBoxLayout(self)
+            margin = scaled(24, scale)
+            root.setContentsMargins(margin, margin, margin, margin)
+            root.setSpacing(scaled(28, scale))
+            root.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignTop)
+            root.addLayout(right, 1)
 
         self.tick = QTimer(self)
         self.tick.timeout.connect(self._refresh_bar)
@@ -551,7 +639,8 @@ class MusicPage(QWidget):
     def _set_play_icon(self, playing):
         state = "pause" if playing else "play"
         fallback = "⏸" if playing else "▶"
-        self._set_control_icon(self.btn_play, state, fallback, 52)
+        self._set_control_icon(
+            self.btn_play, state, fallback, scaled(52, self.scale))
 
     def on_media(self, info: dict):
         if info.get("error"):
@@ -597,9 +686,11 @@ class PlaylistsPage(QWidget):
     COLS = 4
     ICON = 150
 
-    def __init__(self, worker: SpotifyWorker):
+    def __init__(self, worker: SpotifyWorker, scale=1.0):
         super().__init__()
         self.worker = worker
+        self.scale = scale
+        self.icon = scaled(self.ICON, scale)
         self.buttons = []
 
         head = QLabel("> /Playlist")
@@ -618,7 +709,7 @@ class PlaylistsPage(QWidget):
 
         self.holder = QWidget()
         self.grid = QGridLayout(self.holder)
-        self.grid.setSpacing(12)
+        self.grid.setSpacing(scaled(12, scale))
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -630,7 +721,9 @@ class PlaylistsPage(QWidget):
                               QScroller.ScrollerGestureType.LeftMouseButtonGesture)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 16, 24, 8)
+        lay.setContentsMargins(
+            scaled(24, scale), scaled(16, scale),
+            scaled(24, scale), scaled(8, scale))
         lay.addLayout(top)
         lay.addWidget(self.status)
         lay.addWidget(self.scroll, 1)
@@ -647,15 +740,16 @@ class PlaylistsPage(QWidget):
         for b in self.buttons:
             b.deleteLater()
         self.buttons = []
-        ph = QPixmap(self.ICON, self.ICON)
+        ph = QPixmap(self.icon, self.icon)
         ph.fill(QColor(PANEL))
         for i, it in enumerate(items):
             b = QToolButton()
             b.setIcon(QIcon(ph))
-            b.setIconSize(QSize(self.ICON, self.ICON))
+            b.setIconSize(QSize(self.icon, self.icon))
             b.setText(self._short(it["name"]))
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            b.setFixedSize(228, 212)
+            b.setFixedSize(
+                scaled(228, self.scale), scaled(212, self.scale))
             b.clicked.connect(lambda _, n=it["name"], u=it["uri"]: self._play(n, u))
             self.grid.addWidget(b, i // self.COLS, i % self.COLS)
             self.buttons.append(b)
@@ -664,7 +758,7 @@ class PlaylistsPage(QWidget):
         pm = QPixmap()
         if 0 <= i < len(self.buttons) and pm.loadFromData(data):
             self.buttons[i].setIcon(QIcon(pm.scaled(
-                self.ICON, self.ICON, Qt.AspectRatioMode.KeepAspectRatio,
+                self.icon, self.icon, Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation)))
 
     def _play(self, name, uri):
@@ -674,7 +768,7 @@ class PlaylistsPage(QWidget):
 
 
 class Main(QWidget):
-    def __init__(self):
+    def __init__(self, scale=1.0, large_layout=False, screen_height=600):
         super().__init__()
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -682,12 +776,12 @@ class Main(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(style_for_scale(scale))
 
         self.worker = SpotifyWorker()
         self.stack = QStackedWidget()
-        self.music = MusicPage()
-        self.playlists = PlaylistsPage(self.worker)
+        self.music = MusicPage(scale, large_layout, screen_height)
+        self.playlists = PlaylistsPage(self.worker, scale)
         self.stack.addWidget(self.music)
         self.stack.addWidget(self.playlists)
         self.playlists.played.connect(lambda: self.go_to(0))
@@ -708,15 +802,16 @@ class Main(QWidget):
         self.clock.setObjectName("accent")
 
         bottom = QHBoxLayout()
-        bottom.setContentsMargins(24, 0, 24, 12)
+        bottom.setContentsMargins(
+            scaled(24, scale), 0, scaled(24, scale), scaled(12, scale))
         bottom.addWidget(prev_b)
         bottom.addStretch()
         bottom.addWidget(self.dots)
         bottom.addStretch()
         bottom.addWidget(self.clock)
-        bottom.addSpacing(12)
+        bottom.addSpacing(scaled(12, scale))
         bottom.addWidget(next_b)
-        bottom.addSpacing(16)
+        bottom.addSpacing(scaled(16, scale))
         bottom.addWidget(close_b)
 
         lay = QVBoxLayout(self)
@@ -735,8 +830,7 @@ class Main(QWidget):
         self.worker.playlist_name.connect(self.music.set_playlist_name)
         self.playlist_timer = QTimer(self)
         self.playlist_timer.timeout.connect(self.worker.poll_playlist_name)
-        self.playlist_timer.start(5000)
-        self.worker.poll_playlist_name()
+        self.playlist_timer.start(60000)
         QTimer.singleShot(500, self.worker.load)
 
         # swipe: tracciato a livello applicazione
@@ -776,11 +870,25 @@ class Main(QWidget):
 
 def main():
     app = QApplication(sys.argv)
-    w = Main()
-    # sceglie il 7" altrimenti schermo principale
-    target = next((s for s in app.screens()
-                   if s.size().width() == 1024 and s.size().height() == 600),
-                  app.primaryScreen())
+    screens = app.screens()
+    try:
+        config = json.loads(CONFIG_PATH.read_text("utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        config = {}
+    if not isinstance(config, dict):
+        config = {}
+    for index, screen in enumerate(screens):
+        width, height = screen_pixel_size(screen)
+        primary = " (principale)" if screen == app.primaryScreen() else ""
+        print(f"Schermo {index}: {screen.name()} ({width}x{height} px){primary}")
+    target = select_screen(screens, config.get("screen_index"))
+    scale = min(target.size().width() / 1024, target.size().height() / 600)
+    physical_width, physical_height = screen_pixel_size(target)
+    large_layout = physical_width >= 1600 and physical_height >= 900
+    print(
+        f"Schermo selezionato: {target.name()} "
+        f"({physical_width}x{physical_height} px)")
+    w = Main(scale, large_layout, target.size().height())
     w.setGeometry(target.geometry())
     w.show()
     sys.exit(app.exec())
