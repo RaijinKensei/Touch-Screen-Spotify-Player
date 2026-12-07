@@ -68,11 +68,7 @@ Dalla cartella del progetto, con l'ambiente virtuale attivo:
 python touch_music.py
 ```
 
-La finestra è senza bordi e sempre in primo piano. Se è collegato uno schermo
-1024×600, il programma lo usa; altrimenti apre l'interfaccia sullo schermo
-principale.
-
-## Struttura del progetto
+Struttura del progetto
 
 Il codice applicativo è organizzato nel package `spotify_player` secondo il
 pattern MVC: `models/` gestisce media e Spotify, `views/` contiene finestre,
@@ -82,7 +78,7 @@ pagine e widget, `controllers/` coordina i modelli con l'interfaccia. Il file
 ## Uso
 
 - **Pagina Media:** mostra il brano e la copertina correnti. I pulsanti
-  precedente, play/pausa e successivo inviano i comandi multimediali di Windows.
+  precedente, play/pausa e successivo, inviano i comandi multimediali di Windows.
 - **Visualizzatore:** le 48 bande reagiscono allo spettro dell'audio in uscita;
   il colore e l'indicatore mostrano l'avanzamento del brano.
 - **Volume:** i pulsanti del volume inviano i relativi comandi multimediali di
