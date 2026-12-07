@@ -12,7 +12,7 @@ il volume di sistema e di avviare le playlist dell'account Spotify.
 - Connessione Internet.
 - Account Spotify e app Spotify disponibile su un dispositivo attivo.
 - Account Spotify Premium per avviare la riproduzione tramite Spotify Web API.
-- Display touch facoltativo: l'interfaccia funziona anche con mouse.
+- Display touch facoltativo: l'interfaccia funziona anche su Desktop.
 
 Dipendenze Python:
 
@@ -41,7 +41,6 @@ python -m pip install PyQt6 winsdk soundcard numpy
    ```text
    http://127.0.0.1:8888/callback
    ```
-
 3. Copiare il **Client ID** dell'app nel file `config.json`
 
    ```json
@@ -72,6 +71,13 @@ python touch_music.py
 La finestra è senza bordi e sempre in primo piano. Se è collegato uno schermo
 1024×600, il programma lo usa; altrimenti apre l'interfaccia sullo schermo
 principale.
+
+## Struttura del progetto
+
+Il codice applicativo è organizzato nel package `spotify_player` secondo il
+pattern MVC: `models/` gestisce media e Spotify, `views/` contiene finestre,
+pagine e widget, `controllers/` coordina i modelli con l'interfaccia. Il file
+`touch_music.py` resta il punto d'avvio compatibile.
 
 ## Uso
 
